@@ -1,0 +1,13 @@
+# requirements.txt — laptop side (orchestrator, sim, dashboard, training)
+paho-mqtt==2.1.0
+numpy>=1.26
+pandas>=2.2
+scikit-learn>=1.5
+matplotlib>=3.8
+streamlit>=1.36
+simpy==4.1.1
+networkx>=3.3
+gymnasium>=0.29
+stable-baselines3>=2.3.2
+torch>=2.2
+tensorflow>=2.16

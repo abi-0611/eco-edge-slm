@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pio/
+.vscode/
+logs/*
+!logs/.gitkeep
+models/*
+!models/.gitkeep
+*.csv
+*.log
+.DS_Store

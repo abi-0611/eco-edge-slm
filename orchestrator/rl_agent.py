@@ -217,8 +217,10 @@ class OrchestratorService:
     def __init__(self, args):
         self.args = args
         self.nodes: Dict[str, LiveNodeState] = defaultdict(LiveNodeState)
+        # unique ID per run so concurrent/sequential runs never kick each other
+        client_id = f"orchestrator-{args.policy}-{int(time.time())}"
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
-                                  client_id="orchestrator")
+                                  client_id=client_id)
         self.client.on_connect = self._on_connect
         self.client.on_message = self._on_message
         self.stop_evt = threading.Event()
@@ -316,7 +318,7 @@ class OrchestratorService:
 
         st.last_action_ts = time.time()
 
-        if len(self.decisions) % 50 == 0:
+        if len(self.decisions) % 20 == 0:
             self._flush_csv()
             log.info("decisions=%d  recent action dist=%s",
                      len(self.decisions),
@@ -360,13 +362,23 @@ class OrchestratorService:
         except Exception:
             log.exception("CSV flush failed")
 
+    def _flush_loop(self):
+        """Write CSV every 10 s so a forceful kill never loses more than 10 s of data."""
+        while not self.stop_evt.wait(10):
+            self._flush_csv()
+
     def start(self):
         self.client.connect(self.args.broker, self.args.port, keepalive=60)
-        self.client.loop_forever()
+        self.client.loop_start()          # background thread — safe to publish inside callbacks
+        threading.Thread(target=self._flush_loop, daemon=True).start()
+        self.stop_evt.wait()              # block until stop() is called
 
     def stop(self):
+        self.stop_evt.set()
         self._flush_csv()
-        try: self.client.disconnect()
+        try:
+            self.client.loop_stop()
+            self.client.disconnect()
         except Exception: pass
 
 

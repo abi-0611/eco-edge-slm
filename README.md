@@ -137,7 +137,9 @@ pip install -r requirements.txt
 
 # Mosquitto broker (PHASE 1 section 1.4)
 # Linux: sudo cp broker/ecoedge.conf /etc/mosquitto/conf.d/ && sudo systemctl restart mosquitto
-# Windows/Mac: start the service and point it at broker/ecoedge.conf
+# Windows/Mac: from repo root, `mosquitto -c broker/ecoedge.conf -v` (or point the service at that file).
+# If you see "Only one usage of each socket address" on Windows, another broker is on 1883 — run
+# `Stop-Service mosquitto` in an elevated PowerShell, or use the already-running instance if it allows anonymous clients.
 
 python orchestrator/rl_agent.py train --steps 80000 --out models/ppo_ecoedge.zip
 python launcher/main.py --policy ppo

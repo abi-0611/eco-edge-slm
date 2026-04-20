@@ -34,59 +34,76 @@ st.set_page_config(page_title="EcoEdge-SLM", layout="wide",
                    initial_sidebar_state="expanded")
 
 
-def init_state():
-    ss = st.session_state
-    if "telem" not in ss:
-        ss.telem        = defaultdict(lambda: deque(maxlen=200))
-        ss.status       = {}
-        ss.decisions    = deque(maxlen=2000)
-        ss.advice       = {}
-        ss.results      = deque(maxlen=2000)
-        ss.lock         = threading.Lock()
-        ss.mqtt_started = False
+# ---------------------------------------------------------------------------
+# True singleton: @st.cache_resource is called exactly once per process,
+# survives Streamlit reruns and multiple browser tabs. The MQTT thread is
+# started inside it, so exactly one listener exists for the dashboard's
+# lifetime.
+# ---------------------------------------------------------------------------
+@st.cache_resource
+def get_mqtt_state():
+    state = {
+        "telem":     defaultdict(lambda: deque(maxlen=200)),
+        "status":    {},
+        "decisions": deque(maxlen=2000),
+        "advice":    {},
+        "results":   deque(maxlen=2000),
+        "lock":      threading.Lock(),
+        "conn":      {"rc": None, "msgs": 0, "last_topic": None,
+                      "last_ts": 0, "errors": []},
+    }
 
-init_state()
-
-
-def mqtt_thread(state):
     def on_connect(c, u, f, rc, props=None):
+        state["conn"]["rc"] = rc
         c.subscribe("ecoedge/#", qos=0)
+
     def on_message(c, u, msg):
+        with state["lock"]:
+            state["conn"]["msgs"]       += 1
+            state["conn"]["last_topic"]  = msg.topic
+            state["conn"]["last_ts"]     = time.time()
         try:
             d = json.loads(msg.payload.decode("utf-8", errors="replace"))
         except Exception:
             return
-        with state.lock:
-            t = msg.topic
+        t = msg.topic
+        with state["lock"]:
             if t.endswith("/telemetry"):
                 nid = d.get("node")
-                if nid: state.telem[nid].append(d)
+                if nid:
+                    state["telem"][nid].append(d)
             elif t.endswith("/status"):
                 nid = d.get("node")
-                if nid: state.status[nid] = d
+                if nid:
+                    state["status"][nid] = d
             elif t == "ecoedge/orchestrator/decision":
-                state.decisions.append(d)
+                state["decisions"].append(d)
             elif t == "ecoedge/orchestrator/result":
-                state.results.append(d)
+                state["results"].append(d)
             elif t == "ecoedge/pi/advice":
                 nid = d.get("node")
-                if nid: state.advice[nid] = d
+                if nid:
+                    state["advice"][nid] = d
 
-    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="dashboard")
-    c.on_connect = on_connect
-    c.on_message = on_message
-    while True:
-        try:
-            c.connect(ARGS.broker, ARGS.port, 60)
-            c.loop_forever()
-        except Exception:
-            time.sleep(2)
+    def runner():
+        c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                        client_id=f"dashboard-{int(time.time())}")
+        c.on_connect = on_connect
+        c.on_message = on_message
+        while True:
+            try:
+                c.connect(ARGS.broker, ARGS.port, 60)
+                c.loop_forever()
+            except Exception as e:
+                state["conn"]["errors"].append(str(e))
+                state["conn"]["errors"] = state["conn"]["errors"][-5:]
+                time.sleep(2)
 
-if not st.session_state.mqtt_started:
-    threading.Thread(target=mqtt_thread,
-                     args=(st.session_state,),
-                     daemon=True).start()
-    st.session_state.mqtt_started = True
+    threading.Thread(target=runner, daemon=True, name="dash-mqtt").start()
+    return state
+
+
+STATE = get_mqtt_state()
 
 
 @st.cache_resource
@@ -97,8 +114,25 @@ def control_client():
     return c
 
 
+# ---------------------------------------------------------------------------
+# Sidebar
+# ---------------------------------------------------------------------------
 st.sidebar.title("EcoEdge-SLM Controls")
 st.sidebar.caption(f"Broker: `{ARGS.broker}:{ARGS.port}`")
+
+conn = STATE["conn"]
+rc   = conn["rc"]
+if rc == 0:
+    st.sidebar.success(f"MQTT OK - {conn['msgs']} msgs")
+elif rc is None:
+    st.sidebar.warning("MQTT connecting...")
+else:
+    st.sidebar.error(f"MQTT rc={rc}")
+if conn["last_topic"]:
+    ago = time.time() - conn["last_ts"]
+    st.sidebar.caption(f"last: `{conn['last_topic']}` ({ago:.0f}s ago)")
+if conn["errors"]:
+    st.sidebar.caption(f"err: {conn['errors'][-1]}")
 
 st.sidebar.subheader("Network outage simulator")
 col_a, col_b = st.sidebar.columns(2)
@@ -112,7 +146,7 @@ if col_b.button("60 s @ 100%"):
     st.sidebar.success("outage 60s/100% sent")
 
 st.sidebar.subheader("Baseline switcher")
-policy = st.sidebar.selectbox(
+st.sidebar.selectbox(
     "Active policy (run separately)", ["ppo", "static_local", "cloud_only", "naive_buffer"])
 st.sidebar.caption("Restart `rl_agent.py serve --policy <x>` to apply.")
 
@@ -120,28 +154,31 @@ st.sidebar.subheader("Refresh")
 refresh_s = st.sidebar.slider("Auto-refresh (seconds)", 1, 10, 3)
 
 
+# ---------------------------------------------------------------------------
 st.title("EcoEdge-SLM Live Dashboard")
 st.caption("Hybrid edge-AI orchestrator - 2 real ESP32 + 8 sim nodes + Pi SLM")
 
-with st.session_state.lock:
-    telem_snap     = {k: list(v) for k, v in st.session_state.telem.items()}
-    status_snap    = dict(st.session_state.status)
-    decisions_snap = list(st.session_state.decisions)
-    results_snap   = list(st.session_state.results)
-    advice_snap    = dict(st.session_state.advice)
+with STATE["lock"]:
+    telem_snap     = {k: list(v) for k, v in STATE["telem"].items()}
+    status_snap    = dict(STATE["status"])
+    decisions_snap = list(STATE["decisions"])
+    results_snap   = list(STATE["results"])
+    advice_snap    = dict(STATE["advice"])
 
 
+# Fleet status
 st.subheader("Fleet status")
 all_nodes = sorted(telem_snap.keys())
 if not all_nodes:
-    st.info("Waiting for MQTT messages... start the bridge / ESP32s.")
+    st.info(f"Waiting for MQTT messages... (msgs seen: {conn['msgs']}, "
+            f"last topic: {conn['last_topic']}, rc: {rc})")
 else:
     cols = st.columns(5)
     now_ms = int(time.time() * 1000)
     for i, nid in enumerate(all_nodes[:10]):
         with cols[i % 5]:
             last = telem_snap[nid][-1] if telem_snap[nid] else {}
-            ago = (now_ms - last.get("ts", 0)) / 1000.0 if last else 9999
+            ago  = (now_ms - last.get("ts", 0)) / 1000.0 if last else 9999
             color = "OK" if ago < 90 else ("WARN" if ago < 300 else "DOWN")
             st.metric(
                 label=f"[{color}] {nid}",
@@ -156,6 +193,7 @@ else:
                            f"{'OUTAGE' if stt.get('outage') else ''}")
 
 
+# Live temperature chart
 st.subheader("Live temperature (last 50 samples / node)")
 rows = []
 for nid, dq in telem_snap.items():
@@ -167,6 +205,7 @@ if rows:
     st.line_chart(pivot, height=260)
 
 
+# Orchestrator action distribution
 st.subheader("Orchestrator action distribution (last 5 min)")
 if decisions_snap:
     dd = pd.DataFrame(decisions_snap)
@@ -185,6 +224,7 @@ else:
     st.info("Orchestrator has not published any decisions yet.")
 
 
+# Cumulative energy by policy
 st.subheader("Cumulative energy by policy")
 ENERGY_LOOKUP = {
     "local_full":180,"local_quant":90,"offload_peer":140,
@@ -201,23 +241,23 @@ for label, path in file_map.items():
     if os.path.isfile(path):
         try:
             x = pd.read_csv(path)
-            x["energy_mj"] = x["action"].map(ENERGY_LOOKUP).fillna(100)
+            x["energy_mj"]     = x["action"].map(ENERGY_LOOKUP).fillna(100)
             x["cum_energy_mj"] = x["energy_mj"].cumsum()
-            x["policy"] = label
-            dfs.append(x[["ts","cum_energy_mj","policy"]])
+            x["policy"]        = label
+            x["decision"]      = range(len(x))
+            dfs.append(x[["decision","cum_energy_mj","policy"]])
         except Exception as e:
             st.caption(f"Could not parse {path}: {e}")
 if dfs:
-    big = pd.concat(dfs)
-    st.line_chart(big.pivot_table(index="ts",
-                                  columns="policy",
-                                  values="cum_energy_mj"),
-                  height=260)
+    big   = pd.concat(dfs)
+    pivot = big.pivot_table(index="decision", columns="policy", values="cum_energy_mj")
+    st.line_chart(pivot, height=260)
 else:
     st.info("Run baselines (`rl_agent.py serve --policy <x>`) and rename the "
             "produced `logs/decisions.csv` to `logs/decisions_<policy>.csv`.")
 
 
+# Pi advice
 st.subheader("Latest irrigation advice (Pi - SmolLM2-135M)")
 if advice_snap:
     for nid, d in list(advice_snap.items())[-6:]:
@@ -230,7 +270,8 @@ else:
 
 st.caption(f"Last refresh: {time.strftime('%H:%M:%S')}  "
            f"-  decisions={len(decisions_snap)}  "
-           f"results={len(results_snap)}")
+           f"results={len(results_snap)}  "
+           f"mqtt_msgs={conn['msgs']}")
 
 time.sleep(refresh_s)
 st.rerun()

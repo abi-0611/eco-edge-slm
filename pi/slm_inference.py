@@ -81,6 +81,27 @@ def rule_based_advice(temp: float, hum: float) -> str:
     return "Conditions stable: maintain current irrigation schedule."
 
 
+def _extract_advice(stdout: str, stderr: str) -> str:
+    """Pull the first content line that follows 'Advice:' in llama-cli output."""
+    combined = stdout + "\n" + stderr
+    marker   = "Advice:"
+    if marker in combined:
+        after = combined.split(marker)[-1]
+    else:
+        after = stdout  # fallback: use raw stdout
+    for raw in after.split("\n"):
+        line = raw.strip().lstrip("> ").strip('"').strip("'").strip()
+        # Skip blank lines, stat lines, build/model headers
+        if (not line
+                or line.startswith("[")
+                or line.startswith("build")
+                or line.startswith("model")
+                or line.startswith("llama")):
+            continue
+        return line
+    return ""
+
+
 class LlamaRunner:
     """One-at-a-time llama-cli invocation. Pi has 512 MB RAM."""
 
@@ -122,9 +143,9 @@ class LlamaRunner:
                      "-n", str(self.max_tokens),
                      "-t", str(self.threads),
                      "--temp", str(self.temp),
-                     "--repeat-penalty", "1.2",
-                     "--no-display-prompt",
-                     "-no-cnv"],
+                     "--repeat-penalty", "1.2"],
+                    # input="" sends EOF to stdin immediately → exits interactive mode
+                    input="",
                     capture_output=True, text=True, timeout=self.timeout_s,
                 )
             except subprocess.TimeoutExpired:
@@ -134,7 +155,7 @@ class LlamaRunner:
                 log.exception("llama.cpp error: %s", e)
                 return rule_based_advice(t, h), time.monotonic() - start
         latency = time.monotonic() - start
-        text = (proc.stdout or "").strip().split("\n")[0]
+        text = _extract_advice(proc.stdout or "", proc.stderr or "")
         if not text:
             text = rule_based_advice(t, h)
         return text, latency

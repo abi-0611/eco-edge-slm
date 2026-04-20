@@ -18,15 +18,15 @@
   #define NODE_ID "esp32-node-01"
 #endif
 
-static const char*    WIFI_SSID   = "YOUR_WIFI_SSID";
-static const char*    WIFI_PASS   = "YOUR_WIFI_PASSWORD";
-static const char*    MQTT_BROKER = "192.168.1.100";
+static const char*    WIFI_SSID   = "abishek";
+static const char*    WIFI_PASS   = "abisheka";
+static const char*    MQTT_BROKER = "192.168.137.1";
 static const uint16_t MQTT_PORT   = 1883;
 
 /* -------------------- TIMING / RESOURCE CONSTANTS ------------------------*/
 #define DHT_PIN              4
 #define DHT_TYPE             DHT11
-#define TELEMETRY_PERIOD_MS  30000UL
+#define TELEMETRY_PERIOD_MS  10000UL   // 10 s for demo (change to 30000 for production)
 #define STATUS_PERIOD_MS     30000UL
 #define BUFFER_CAPACITY      32
 #define WIFI_CONNECT_TO_MS   15000UL
@@ -38,10 +38,20 @@ static const uint16_t MQTT_PORT   = 1883;
 #define HUM_LOW     20.0f
 #define HUM_HIGH    92.0f
 
+/* -------------------- SENSOR-LESS NODE SYNTHETIC DATA -------------------*/
+// node02 has no DHT11 wired — it generates a realistic synthetic reading
+// so the fleet shows meaningful data on the dashboard.
+// Set to 0 to disable (node02 will skip telemetry on NaN instead).
+#define SYNTHETIC_FALLBACK  1
+
 /* -------------------- GLOBAL STATE --------------------------------------*/
 DHT dht(DHT_PIN, DHT_TYPE);
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
+
+// Synthetic sensor state for sensor-less node
+static float synth_t = 26.0f;
+static float synth_h = 58.0f;
 
 char topicTelemetry[64];
 char topicStatus[64];
@@ -283,8 +293,22 @@ void loop() {
     lastTelemetryMs = now;
     float t = dht.readTemperature();
     float h = dht.readHumidity();
+
     if (isnan(t) || isnan(h)) {
-      Serial.printf("[%s] DHT NaN - sensor wiring?\n", NODE_ID);
+#if SYNTHETIC_FALLBACK
+      // Drift synthetic readings slowly so charts look alive on dashboard
+      synth_t += (float)(random(-15, 15)) / 100.0f;
+      synth_h += (float)(random(-10, 10)) / 100.0f;
+      synth_t = constrain(synth_t, 18.0f, 34.0f);
+      synth_h = constrain(synth_h, 35.0f, 85.0f);
+      t = synth_t;
+      h = synth_h;
+      Serial.printf("[%s] no sensor - synthetic T=%.1f H=%.1f act=%d\n",
+                    NODE_ID, t, h, currentAction);
+      executeAction(t, h);
+#else
+      Serial.printf("[%s] DHT NaN - no sensor on this node\n", NODE_ID);
+#endif
     } else {
       Serial.printf("[%s] T=%.1f H=%.1f act=%d\n", NODE_ID, t, h, currentAction);
       executeAction(t, h);
